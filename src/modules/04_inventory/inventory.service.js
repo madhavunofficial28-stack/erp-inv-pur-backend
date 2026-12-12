@@ -771,87 +771,74 @@ async function recordProjectReturn(companyId, body) {
 // ============================================================================
 // 5. PRODUCT REQUESTS & ATOMIC STOCK APPROVAL WORKFLOW
 // ============================================================================
-async function saveProductRequest(companyId, r) {
-  await db.query(
-    `INSERT INTO inv_product_requests (
-      id, company_id, request_no, product_id, sku_code, product_name, category,
-      warehouse_id, warehouse_name, bin_code, requested_qty, uom,
-      estimated_unit_price, priority, status, requested_by, required_by_date, remarks, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    ON DUPLICATE KEY UPDATE status=VALUES(status), remarks=VALUES(remarks)`,
-    [
-      r.id || `REQ-${Date.now()}`,
-      companyId,
-      r.request_no,
-      r.product_id,
-      r.sku_code,
-      r.product_name,
-      r.category || 'Raw Material',
-      r.warehouse_id || '',
-      r.warehouse_name || '',
-      r.bin_code || '',
-      Number(r.requested_qty || 1),
-      r.uom || 'Pcs',
-      Number(r.estimated_unit_price || 0),
-      r.priority || 'normal',
-      r.status || 'pending',
-      r.requested_by || 'Store Lead',
-      toSqlDate(r.required_by_date) || toSqlDate(new Date()),
-      r.remarks || '',
-      toSqlDate(r.created_at) || toSqlDate(new Date()),
-    ]
-  );
-}
+async function saveProduct(companyId, p) {
+  const id = p.id || `PRD-${Date.now()}`;
+  const cleanSku = (p.sku_code || '').trim().toUpperCase();
+  const cleanName = (p.product_name || '').trim().replace(/\s+/g, ' ');
 
-async function updateProductRequestStatus(companyId, id, status) {
-  await db.query(
-    'UPDATE inv_product_requests SET status = ? WHERE id = ? AND company_id = ?',
-    [status || 'pending', id, companyId]
-  );
-}
+  if (!cleanSku || !cleanName) {
+    throw createHttpError(400, 'SKU Code and Product Name are required.');
+  }
 
-async function saveStockRequest(companyId, r) {
+  // 1. Duplicate SKU check (excluding current product in edit mode)
+  const [dupSku] = await db.query(
+    `SELECT id, sku_code FROM inv_products
+     WHERE company_id = ? AND id != ? AND UPPER(TRIM(sku_code)) = ?
+     LIMIT 1`,
+    [companyId, id, cleanSku]
+  );
+  if (dupSku.length > 0) {
+    throw createHttpError(409, `SKU "${cleanSku}" already exists.`);
+  }
+
+  // 2. Duplicate Product Name check across different SKUs
+  const [dupName] = await db.query(
+    `SELECT id, sku_code, product_name FROM inv_products
+     WHERE company_id = ? AND id != ? AND LOWER(TRIM(product_name)) = LOWER(?)
+     LIMIT 1`,
+    [companyId, id, cleanName]
+  );
+  if (dupName.length > 0) {
+    throw createHttpError(
+      409,
+      `Product "${cleanName}" already exists under SKU "${dupName[0].sku_code}".`
+    );
+  }
+
   await db.query(
-    `INSERT INTO inv_stock_requests (
-      id, company_id, voucher_no, type, product_id, sku_code, product_name, category,
-      uom, warehouse_id, warehouse_name, bin_code, quantity, good_qty, damaged_qty,
-      unit_cost, priority, required_by_date, party_or_dept, requested_by,
-      project_id, project_name, remarks, status, rejection_reason, forwarded_pr_no, created_at, actioned_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `INSERT INTO inv_products (
+      id, company_id, sku_code, product_name, category, sub_category, uom,
+      warehouse_id, warehouse_name, bin_id, bin_code,
+      purchase_price, selling_price, min_reorder_level, current_stock, expiry_date
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON DUPLICATE KEY UPDATE
-      status=VALUES(status), rejection_reason=VALUES(rejection_reason),
-      forwarded_pr_no=VALUES(forwarded_pr_no), actioned_at=VALUES(actioned_at)`,
+      sku_code=VALUES(sku_code), product_name=VALUES(product_name),
+      category=VALUES(category), sub_category=VALUES(sub_category), uom=VALUES(uom),
+      warehouse_id=VALUES(warehouse_id), warehouse_name=VALUES(warehouse_name),
+      bin_id=VALUES(bin_id), bin_code=VALUES(bin_code),
+      purchase_price=VALUES(purchase_price), selling_price=VALUES(selling_price),
+      min_reorder_level=VALUES(min_reorder_level), current_stock=VALUES(current_stock),
+      expiry_date=VALUES(expiry_date)`,
     [
-      r.id || `SREQ-${Date.now()}`,
+      id,
       companyId,
-      r.voucher_no,
-      r.type,
-      r.product_id || null,
-      r.sku_code || 'NEW-ITEM',
-      r.product_name,
-      r.category || 'Raw Material',
-      r.uom || 'Pcs',
-      r.warehouse_id || '',
-      r.warehouse_name || '',
-      r.bin_code || '',
-      Number(r.quantity || 0),
-      Number(r.good_qty || 0),
-      Number(r.damaged_qty || 0),
-      Number(r.unit_cost || 0),
-      r.priority || 'normal',
-      toSqlDate(r.required_by_date),
-      r.party_or_dept || '',
-      r.requested_by || 'Staff',
-      r.project_id || null,
-      r.project_name || '',
-      r.remarks || '',
-      r.status || 'pending',
-      r.rejection_reason || '',
-      r.forwarded_pr_no || null,
-      toSqlDate(r.created_at) || toSqlDate(new Date()),
-      toSqlDate(r.actioned_at),
+      cleanSku,
+      cleanName,
+      (p.category || 'Raw Material').trim(),
+      (p.sub_category || 'General').trim(),
+      (p.uom || 'Pcs').trim(),
+      p.warehouse_id || '',
+      p.warehouse_name || '',
+      p.bin_id || '',
+      p.bin_code || '',
+      Number(p.purchase_price || 0),
+      Number(p.selling_price || 0),
+      Number(p.min_reorder_level || 10),
+      Number(p.current_stock || 0),
+      toSqlDate(p.expiry_date),
     ]
   );
+  return { id };
 }
 
 async function forwardMaterialRequestToPurchase(companyId, id, body) {

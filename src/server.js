@@ -2,7 +2,6 @@ const dotenv = require('dotenv');
 const path = require('path');
 
 dotenv.config({ path: path.resolve(__dirname, '../.env') });
-dotenv.config({ path: path.resolve(__dirname, '../.env') });
 
 // Trigger DB connection & auto-migration on boot
 require('./config/db');
