@@ -11,6 +11,10 @@ router.post('/queue', ctrl.addToQueue);
 router.delete('/queue/:id', ctrl.removeFromQueue);
 
 router.post('/orders', ctrl.saveOrder);
+router.patch('/orders/:id/approve', ctrl.approveOrder);
+router.post('/orders/:id/inventory-reject', ctrl.rejectOrderByInventory);
+router.post('/orders/:id/receive', ctrl.receiveOrderIntoInventory);
+
 router.post('/rejections', ctrl.saveRejection);
 
 module.exports = router;

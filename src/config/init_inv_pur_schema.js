@@ -1,4 +1,8 @@
+const db = require('./db'); // agar ye file src/config/ mein hai toh './db' sahi hai
+
 async function initInvPurSchema(connection) {
+  const conn = connection || db;
+
   const ddls = [
     // 1. CATEGORIES
     `CREATE TABLE IF NOT EXISTS inv_categories (
@@ -191,7 +195,7 @@ async function initInvPurSchema(connection) {
         REFERENCES inv_projects(id) ON DELETE CASCADE
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
 
-    // 11. PURCHASE VENDORS
+    // 11. PURCHASE VENDORS (WITH PINCODE)
     `CREATE TABLE IF NOT EXISTS pur_vendors (
       id VARCHAR(64) PRIMARY KEY,
       company_id INT NOT NULL DEFAULT 1,
@@ -202,6 +206,7 @@ async function initInvPurSchema(connection) {
       email VARCHAR(120) NULL,
       gstin VARCHAR(30) NULL,
       address TEXT NULL,
+      pincode VARCHAR(20) NULL,
       payment_terms VARCHAR(60) NOT NULL DEFAULT 'Net 30',
       status VARCHAR(20) NOT NULL DEFAULT 'Active',
       created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
@@ -281,8 +286,17 @@ async function initInvPurSchema(connection) {
   ];
 
   for (const sql of ddls) {
-    await connection.query(sql);
+    await conn.query(sql);
   }
+
+  // Safe migration: agar pur_vendors pehle se bani hai aur pincode column missing hai
+  const [cols] = await conn.query("SHOW COLUMNS FROM pur_vendors LIKE 'pincode'");
+  if (cols.length === 0) {
+    await conn.query(
+      'ALTER TABLE pur_vendors ADD COLUMN pincode VARCHAR(20) NULL AFTER address'
+    );
+  }
+
   console.log('✅ All 14 Inventory & Purchase tables verified/created!');
 }
 
