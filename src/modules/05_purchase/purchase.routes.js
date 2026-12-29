@@ -21,6 +21,9 @@ router.post('/rejections', ctrl.saveRejection);
 router.get('/rfq/mail-template', mailCtrl.getRfqMailTemplate);
 router.post('/rfq/mail-template', mailCtrl.saveRfqMailTemplate);
 router.post('/rfq/send-email', mailCtrl.sendRfqEmail);
+
+router.get('/final-order/mail-template', mailCtrl.getFinalOrderMailTemplate);
+router.post('/final-order/mail-template', mailCtrl.saveFinalOrderMailTemplate);
 router.post('/final-order/send-email', mailCtrl.sendFinalOrderEmail);
 
 module.exports = router;

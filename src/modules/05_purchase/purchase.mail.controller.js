@@ -64,7 +64,8 @@ function getDefaultRfqTemplate() {
     subject: 'Request for Quote - Please provide pricing for listed items',
     ccEmails: '',
     greeting: 'Greetings from Life Pro Healthcare,',
-    openingComment: 'Please review our requirement below and share your best quotation.',
+    openingComment:
+      'Please review our requirement below and share your best quotation.',
     tableTitle: '',
     closingNote:
       'Please review the details/attachment and provide your best pricing, lead time, and payment terms for these items.',
@@ -77,8 +78,28 @@ function getDefaultRfqTemplate() {
   };
 }
 
-function sanitizeTemplate(raw = {}) {
-  const def = getDefaultRfqTemplate();
+function getDefaultFinalPoTemplate() {
+  return {
+    subject: 'Final Purchase Order - Please confirm items & delivery schedule',
+    ccEmails: '',
+    greeting: 'Greetings from Life Pro Healthcare,',
+    openingComment:
+      'Based on your quotation, please confirm acceptance and dispatch schedule for the following purchase order items:',
+    tableTitle: '',
+    closingNote:
+      'Please review the details/attachment and reply to confirm accepted items and expected delivery schedule.',
+    signOff: 'Best regards,',
+    signatureCompany: 'Life Pro Healthcare',
+    signatureName: '',
+    signatureDepartment: '',
+    signaturePhone: '',
+    attachments: [],
+  };
+}
+
+function sanitizeTemplate(raw = {}, kind = 'rfq') {
+  const def =
+    kind === 'final_po' ? getDefaultFinalPoTemplate() : getDefaultRfqTemplate();
   const safeStr = (val, fallback = '') =>
     typeof val === 'string' ? val.trim() : fallback;
 
@@ -118,26 +139,51 @@ function getCompanyKey(req) {
   );
 }
 
-async function loadSavedTemplate(companyId) {
+function getTemplateStorageKey(companyId, kind = 'rfq') {
+  return kind === 'final_po' ? `${companyId}::final_po` : companyId;
+}
+
+async function loadSavedTemplate(companyId, kind = 'rfq') {
+  const storageKey = getTemplateStorageKey(companyId, kind);
   const db = getDbPool();
   if (db) {
     try {
       await ensureTemplateTable(db);
       const [rows] = await db.query(
         'SELECT template_json FROM purchase_mail_templates WHERE company_id = ? LIMIT 1',
-        [companyId]
+        [storageKey]
       );
       if (rows && rows.length > 0 && rows[0].template_json) {
-        return sanitizeTemplate(JSON.parse(rows[0].template_json));
+        return sanitizeTemplate(JSON.parse(rows[0].template_json), kind);
       }
     } catch (err) {
-      console.error('[MAIL_TEMPLATE_LOAD] DB error:', err.message);
+      console.error(`[MAIL_TEMPLATE_LOAD:${kind}] DB error:`, err.message);
     }
   }
-  if (memoryTemplateStore.has(companyId)) {
-    return sanitizeTemplate(memoryTemplateStore.get(companyId));
+  if (memoryTemplateStore.has(storageKey)) {
+    return sanitizeTemplate(memoryTemplateStore.get(storageKey), kind);
   }
-  return getDefaultRfqTemplate();
+  return kind === 'final_po'
+    ? getDefaultFinalPoTemplate()
+    : getDefaultRfqTemplate();
+}
+
+async function persistTemplate(companyId, rawTemplate, kind = 'rfq') {
+  const storageKey = getTemplateStorageKey(companyId, kind);
+  const template = sanitizeTemplate(rawTemplate, kind);
+  memoryTemplateStore.set(storageKey, template);
+
+  const db = getDbPool();
+  if (db) {
+    await ensureTemplateTable(db);
+    await db.query(
+      `INSERT INTO purchase_mail_templates (company_id, template_json)
+       VALUES (?, ?)
+       ON DUPLICATE KEY UPDATE template_json = VALUES(template_json)`,
+      [storageKey, JSON.stringify(template)]
+    );
+  }
+  return template;
 }
 
 // Parses "Name <a@b.com>, c@d.com" into [{ email, name }] and deduplicates
@@ -378,9 +424,37 @@ async function sendPurchaseMail({
   );
 }
 
+function buildSignatureBlockHtml(tpl, fallbackName) {
+  const lines = [];
+  if (tpl.signatureCompany) {
+    lines.push(
+      `<div style="font-size:16px;font-weight:700;color:#0f766e;margin-bottom:4px;">${escapeHtml(tpl.signatureCompany)}</div>`
+    );
+  }
+  if (tpl.signatureName) {
+    lines.push(
+      `<div style="font-weight:600;color:#1e293b;">${escapeHtml(tpl.signatureName)}</div>`
+    );
+  }
+  if (tpl.signatureDepartment) {
+    lines.push(
+      `<div style="color:#475569;">${escapeHtml(tpl.signatureDepartment)}</div>`
+    );
+  }
+  if (tpl.signaturePhone) {
+    lines.push(
+      `<div style="color:#475569;">${escapeHtml(tpl.signaturePhone)}</div>`
+    );
+  }
+  if (lines.length === 0) {
+    lines.push(`<div style="color:#475569;">${escapeHtml(fallbackName)}</div>`);
+  }
+  return lines.join('');
+}
+
 function buildRfqEmailTemplate({ vendorName, items, template }) {
   const sender = parseFromAddress();
-  const tpl = sanitizeTemplate(template);
+  const tpl = sanitizeTemplate(template, 'rfq');
 
   const greetingLine = tpl.greeting || `Dear ${vendorName},`;
   const openingLine =
@@ -391,7 +465,10 @@ function buildRfqEmailTemplate({ vendorName, items, template }) {
     'Kindly reply to this email with your quotation at the earliest.';
   const signOffLine = tpl.signOff || 'Best regards,';
 
-  const totalQty = items.reduce((sum, item) => sum + (Number(item.rfqQty) || 1), 0);
+  const totalQty = items.reduce(
+    (sum, item) => sum + (Number(item.rfqQty) || 1),
+    0
+  );
 
   const tableTitleRow = tpl.tableTitle
     ? `
@@ -402,7 +479,6 @@ function buildRfqEmailTemplate({ vendorName, items, template }) {
       </tr>`
     : '';
 
-  // SKU column removed as requested
   const rowsHtml = items
     .map(
       (item, idx) => `
@@ -413,33 +489,6 @@ function buildRfqEmailTemplate({ vendorName, items, template }) {
       </tr>`
     )
     .join('');
-
-  const signatureLinesHtml = [];
-  if (tpl.signatureCompany) {
-    signatureLinesHtml.push(
-      `<div style="font-size:16px;font-weight:700;color:#0f766e;margin-bottom:4px;">${escapeHtml(tpl.signatureCompany)}</div>`
-    );
-  }
-  if (tpl.signatureName) {
-    signatureLinesHtml.push(
-      `<div style="font-weight:600;color:#1e293b;">${escapeHtml(tpl.signatureName)}</div>`
-    );
-  }
-  if (tpl.signatureDepartment) {
-    signatureLinesHtml.push(
-      `<div style="color:#475569;">${escapeHtml(tpl.signatureDepartment)}</div>`
-    );
-  }
-  if (tpl.signaturePhone) {
-    signatureLinesHtml.push(
-      `<div style="color:#475569;">${escapeHtml(tpl.signaturePhone)}</div>`
-    );
-  }
-  if (signatureLinesHtml.length === 0) {
-    signatureLinesHtml.push(
-      `<div style="color:#475569;">${escapeHtml(sender.name)}</div>`
-    );
-  }
 
   const html = `
     <div style="font-family:Arial,Helvetica,sans-serif;max-width:740px;margin:0 auto;color:#0f172a;font-size:14px;line-height:1.55;">
@@ -467,7 +516,7 @@ function buildRfqEmailTemplate({ vendorName, items, template }) {
       <p style="margin:14px 0;">${nl2br(closingLine)}</p>
       <p style="margin:14px 0 10px 0;">${nl2br(signOffLine)}</p>
       <div style="margin-top:8px;font-size:13px;line-height:1.5;">
-        ${signatureLinesHtml.join('')}
+        ${buildSignatureBlockHtml(tpl, sender.name)}
       </div>
     </div>
   `;
@@ -504,13 +553,33 @@ function buildRfqEmailTemplate({ vendorName, items, template }) {
   };
 }
 
-function buildFinalPoEmailTemplate({ vendorName, items }) {
+function buildFinalPoEmailTemplate({ vendorName, items, template }) {
   const sender = parseFromAddress();
+  const tpl = sanitizeTemplate(template, 'final_po');
+
+  const greetingLine = tpl.greeting || `Dear ${vendorName},`;
+  const openingLine =
+    tpl.openingComment ||
+    'Based on your quotation, please confirm acceptance and dispatch schedule for the following purchase order items:';
+  const closingLine =
+    tpl.closingNote ||
+    'Please reply to confirm which items are accepted for delivery.';
+  const signOffLine = tpl.signOff || 'Best regards,';
+
   const grandTotal = items.reduce(
     (sum, item) =>
       sum + (Number(item.finalQty) || 0) * (Number(item.unitPrice) || 0),
     0
   );
+
+  const tableTitleRow = tpl.tableTitle
+    ? `
+      <tr>
+        <th colspan="5" style="padding:14px 12px;border:1px solid #1e293b;text-align:center;font-size:17px;font-weight:700;color:#0f172a;background:#ffffff;">
+          ${escapeHtml(tpl.tableTitle)}
+        </th>
+      </tr>`
+    : '';
 
   const rowsHtml = items
     .map((item, idx) => {
@@ -519,47 +588,61 @@ function buildFinalPoEmailTemplate({ vendorName, items }) {
       const total = qty * rate;
       return `
       <tr>
-        <td style="padding:10px;border:1px solid #e2e8f0;text-align:center;">${idx + 1}</td>
-        <td style="padding:10px;border:1px solid #e2e8f0;font-weight:600;">${escapeHtml(item.productName)}</td>
-        <td style="padding:10px;border:1px solid #e2e8f0;text-align:center;">${qty} ${escapeHtml(item.uom || 'Pcs')}</td>
-        <td style="padding:10px;border:1px solid #e2e8f0;text-align:right;">${formatInr(rate)}</td>
-        <td style="padding:10px;border:1px solid #e2e8f0;text-align:right;font-weight:600;">${formatInr(total)}</td>
+        <td style="padding:9px 10px;border:1px solid #1e293b;text-align:center;">${idx + 1}</td>
+        <td style="padding:9px 12px;border:1px solid #1e293b;font-weight:600;text-align:left;">${escapeHtml(item.productName)}</td>
+        <td style="padding:9px 10px;border:1px solid #1e293b;text-align:center;">${qty} ${escapeHtml(item.uom || 'Pcs')}</td>
+        <td style="padding:9px 10px;border:1px solid #1e293b;text-align:right;">${formatInr(rate)}</td>
+        <td style="padding:9px 10px;border:1px solid #1e293b;text-align:right;font-weight:600;">${formatInr(total)}</td>
       </tr>`;
     })
     .join('');
 
   const html = `
-    <div style="font-family:Arial,sans-serif;max-width:720px;margin:0 auto;color:#1e293b;">
-      <h2 style="color:#0f766e;margin-bottom:6px;">Final Purchase Order</h2>
-      <p>Dear <strong>${escapeHtml(vendorName)}</strong>,</p>
-      <p>Based on your quotation, please confirm acceptance and dispatch schedule for the following purchase order items:</p>
-      <table style="width:100%;border-collapse:collapse;margin:16px 0;font-size:14px;">
+    <div style="font-family:Arial,Helvetica,sans-serif;max-width:740px;margin:0 auto;color:#0f172a;font-size:14px;line-height:1.55;">
+      <p style="margin:0 0 12px 0;">${nl2br(greetingLine)}</p>
+      <p style="margin:0 0 16px 0;">${nl2br(openingLine)}</p>
+
+      <table style="width:100%;border-collapse:collapse;margin:16px 0 18px 0;font-size:14px;">
         <thead>
-          <tr style="background:#f1f5f9;">
-            <th style="padding:10px;border:1px solid #e2e8f0;width:45px;">#</th>
-            <th style="padding:10px;border:1px solid #e2e8f0;text-align:left;">Item Name</th>
-            <th style="padding:10px;border:1px solid #e2e8f0;text-align:center;">Final Qty</th>
-            <th style="padding:10px;border:1px solid #e2e8f0;text-align:right;">Unit Price</th>
-            <th style="padding:10px;border:1px solid #e2e8f0;text-align:right;">Total</th>
+          ${tableTitleRow}
+          <tr style="background:#f8fafc;">
+            <th style="padding:9px 10px;border:1px solid #1e293b;width:65px;text-align:center;">Sr. No.</th>
+            <th style="padding:9px 12px;border:1px solid #1e293b;text-align:left;">Item Name</th>
+            <th style="padding:9px 10px;border:1px solid #1e293b;width:110px;text-align:center;">Final Qty</th>
+            <th style="padding:9px 10px;border:1px solid #1e293b;width:120px;text-align:right;">Unit Price</th>
+            <th style="padding:9px 10px;border:1px solid #1e293b;width:130px;text-align:right;">Total</th>
           </tr>
         </thead>
         <tbody>
           ${rowsHtml}
           <tr style="background:#f8fafc;">
-            <td colspan="4" style="padding:11px;border:1px solid #e2e8f0;text-align:right;font-weight:700;">Grand Total</td>
-            <td style="padding:11px;border:1px solid #e2e8f0;text-align:right;font-weight:800;color:#0f766e;">${formatInr(grandTotal)}</td>
+            <td colspan="4" style="padding:10px 12px;border:1px solid #1e293b;text-align:right;font-weight:700;">Grand Total</td>
+            <td style="padding:10px 10px;border:1px solid #1e293b;text-align:right;font-weight:800;color:#0f766e;">${formatInr(grandTotal)}</td>
           </tr>
         </tbody>
       </table>
-      <p style="margin-top:16px;">Please reply to confirm which items are accepted for delivery.</p>
-      <p style="color:#64748b;font-size:12px;">Regards,<br/>${escapeHtml(sender.name)}</p>
+
+      <p style="margin:14px 0;">${nl2br(closingLine)}</p>
+      <p style="margin:14px 0 10px 0;">${nl2br(signOffLine)}</p>
+      <div style="margin-top:8px;font-size:13px;line-height:1.5;">
+        ${buildSignatureBlockHtml(tpl, sender.name)}
+      </div>
     </div>
   `;
 
+  const sigText = [
+    tpl.signatureCompany,
+    tpl.signatureName,
+    tpl.signatureDepartment,
+    tpl.signaturePhone,
+  ].filter(Boolean);
+
   const text = [
-    `Dear ${vendorName},`,
+    greetingLine,
     '',
-    'Final Purchase Order Details:',
+    openingLine,
+    ...(tpl.tableTitle ? ['', tpl.tableTitle] : []),
+    '',
     ...items.map((item, i) => {
       const qty = Number(item.finalQty) || 0;
       const rate = Number(item.unitPrice) || 0;
@@ -567,11 +650,14 @@ function buildFinalPoEmailTemplate({ vendorName, items }) {
     }),
     `Grand Total: ${formatInr(grandTotal)}`,
     '',
-    'Please reply to confirm accepted items for delivery.',
+    closingLine,
+    '',
+    signOffLine,
+    ...(sigText.length ? sigText : [sender.name]),
   ].join('\n');
 
   return {
-    subject: 'Final Purchase Order - Please confirm items & delivery schedule',
+    subject: tpl.subject,
     html,
     text,
   };
@@ -580,7 +666,7 @@ function buildFinalPoEmailTemplate({ vendorName, items }) {
 exports.getRfqMailTemplate = async (req, res) => {
   try {
     const companyId = getCompanyKey(req);
-    const template = await loadSavedTemplate(companyId);
+    const template = await loadSavedTemplate(companyId, 'rfq');
     return res.json({ success: true, template });
   } catch (err) {
     console.error('[GET_RFQ_MAIL_TEMPLATE_ERROR]', err);
@@ -591,20 +677,11 @@ exports.getRfqMailTemplate = async (req, res) => {
 exports.saveRfqMailTemplate = async (req, res) => {
   try {
     const companyId = getCompanyKey(req);
-    const template = sanitizeTemplate(req.body?.template || req.body || {});
-    memoryTemplateStore.set(companyId, template);
-
-    const db = getDbPool();
-    if (db) {
-      await ensureTemplateTable(db);
-      await db.query(
-        `INSERT INTO purchase_mail_templates (company_id, template_json)
-         VALUES (?, ?)
-         ON DUPLICATE KEY UPDATE template_json = VALUES(template_json)`,
-        [companyId, JSON.stringify(template)]
-      );
-    }
-
+    const template = await persistTemplate(
+      companyId,
+      req.body?.template || req.body || {},
+      'rfq'
+    );
     return res.json({
       success: true,
       message: 'RFQ mail format saved successfully.',
@@ -612,6 +689,36 @@ exports.saveRfqMailTemplate = async (req, res) => {
     });
   } catch (err) {
     console.error('[SAVE_RFQ_MAIL_TEMPLATE_ERROR]', err);
+    return res.status(500).json({ success: false, message: err.message });
+  }
+};
+
+exports.getFinalOrderMailTemplate = async (req, res) => {
+  try {
+    const companyId = getCompanyKey(req);
+    const template = await loadSavedTemplate(companyId, 'final_po');
+    return res.json({ success: true, template });
+  } catch (err) {
+    console.error('[GET_FINAL_PO_MAIL_TEMPLATE_ERROR]', err);
+    return res.status(500).json({ success: false, message: err.message });
+  }
+};
+
+exports.saveFinalOrderMailTemplate = async (req, res) => {
+  try {
+    const companyId = getCompanyKey(req);
+    const template = await persistTemplate(
+      companyId,
+      req.body?.template || req.body || {},
+      'final_po'
+    );
+    return res.json({
+      success: true,
+      message: 'Final PO mail format saved successfully.',
+      template,
+    });
+  } catch (err) {
+    console.error('[SAVE_FINAL_PO_MAIL_TEMPLATE_ERROR]', err);
     return res.status(500).json({ success: false, message: err.message });
   }
 };
@@ -633,8 +740,8 @@ exports.sendRfqEmail = async (req, res) => {
 
     const companyId = getCompanyKey(req);
     const template = bodyTemplate
-      ? sanitizeTemplate(bodyTemplate)
-      : await loadSavedTemplate(companyId);
+      ? sanitizeTemplate(bodyTemplate, 'rfq')
+      : await loadSavedTemplate(companyId, 'rfq');
 
     const sentVendors = [];
     const failedVendors = [];
@@ -695,13 +802,18 @@ exports.sendRfqEmail = async (req, res) => {
 
 exports.sendFinalOrderEmail = async (req, res) => {
   try {
-    const { items = [] } = req.body || {};
+    const { items = [], template: bodyTemplate } = req.body || {};
 
     if (!Array.isArray(items) || items.length === 0) {
       return res
         .status(400)
         .json({ success: false, message: 'No final order items provided.' });
     }
+
+    const companyId = getCompanyKey(req);
+    const template = bodyTemplate
+      ? sanitizeTemplate(bodyTemplate, 'final_po')
+      : await loadSavedTemplate(companyId, 'final_po');
 
     const groupedByVendor = new Map();
     for (const item of items) {
@@ -731,10 +843,15 @@ exports.sendFinalOrderEmail = async (req, res) => {
         const mail = buildFinalPoEmailTemplate({
           vendorName: group.vendorName,
           items: group.items,
+          template,
         });
+        const ccList = parseCcRecipients(template.ccEmails, group.vendorEmail);
+
         const result = await sendPurchaseMail({
           toEmail: group.vendorEmail,
           toName: group.vendorName,
+          cc: ccList,
+          attachments: template.attachments,
           ...mail,
         });
         sentVendors.push({
@@ -742,6 +859,8 @@ exports.sendFinalOrderEmail = async (req, res) => {
           name: group.vendorName,
           email: group.vendorEmail,
           itemCount: group.items.length,
+          ccCount: ccList.length,
+          attachmentCount: template.attachments.length,
           provider: result.provider,
         });
       } catch (err) {
