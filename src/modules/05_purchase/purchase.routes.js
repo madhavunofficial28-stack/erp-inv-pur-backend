@@ -1,6 +1,7 @@
 const express = require('express');
 const router = express.Router();
 const ctrl = require('./purchase.controller');
+const mailCtrl = require('./purchase.mail.controller');
 
 router.get('/state', ctrl.getState);
 
@@ -16,5 +17,8 @@ router.post('/orders/:id/inventory-reject', ctrl.rejectOrderByInventory);
 router.post('/orders/:id/receive', ctrl.receiveOrderIntoInventory);
 
 router.post('/rejections', ctrl.saveRejection);
+
+router.post('/rfq/send-email', mailCtrl.sendRfqEmail);
+router.post('/final-order/send-email', mailCtrl.sendFinalOrderEmail);
 
 module.exports = router;
