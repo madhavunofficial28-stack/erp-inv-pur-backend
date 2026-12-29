@@ -18,6 +18,8 @@ router.post('/orders/:id/receive', ctrl.receiveOrderIntoInventory);
 
 router.post('/rejections', ctrl.saveRejection);
 
+router.get('/rfq/mail-template', mailCtrl.getRfqMailTemplate);
+router.post('/rfq/mail-template', mailCtrl.saveRfqMailTemplate);
 router.post('/rfq/send-email', mailCtrl.sendRfqEmail);
 router.post('/final-order/send-email', mailCtrl.sendFinalOrderEmail);
 
