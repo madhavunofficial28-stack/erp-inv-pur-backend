@@ -85,7 +85,7 @@ exports.receiveOrderIntoInventory = async (req, res, next) => {
     const result = await purchaseService.receiveOrderIntoInventory(
       req.companyId,
       req.params.id,
-      req.body?.received_by
+      req.body || {}
     );
     res.json({ success: true, ...result });
   } catch (err) {

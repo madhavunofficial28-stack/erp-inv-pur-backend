@@ -283,7 +283,8 @@ async function rejectOrderByInventory(companyId, poId, { rejected_by, reason }) 
   }
 }
 
-async function receiveOrderIntoInventory(companyId, poId, receivedBy) {
+async function receiveOrderIntoInventory(companyId, poId, payload = {}) {
+  const body = typeof payload === 'string' ? { received_by: payload } : (payload || {});
   const conn = await db.getConnection();
   try {
     await conn.beginTransaction();
@@ -304,69 +305,133 @@ async function receiveOrderIntoInventory(companyId, poId, receivedBy) {
       throw createHttpError(400, 'Already received into Inventory.');
     }
 
+    const orderedQty = Number(po.quantity || 0);
+    const hasSplit = body.good_qty !== undefined || body.damaged_qty !== undefined;
+    const goodQty = hasSplit ? Number(body.good_qty ?? 0) : orderedQty;
+    const damagedQty = hasSplit ? Number(body.damaged_qty ?? (orderedQty - goodQty)) : 0;
+    const damageRemarks = (body.damage_remarks || '').trim();
+
+    if (!Number.isFinite(goodQty) || !Number.isFinite(damagedQty) || goodQty < 0 || damagedQty < 0) {
+      throw createHttpError(400, 'Good and Damaged quantities must be valid non-negative numbers.');
+    }
+    if (goodQty + damagedQty !== orderedQty) {
+      throw createHttpError(
+        400,
+        `Good (${goodQty}) + Damaged (${damagedQty}) must equal Ordered Qty (${orderedQty}).`
+      );
+    }
+
     const [products] = await conn.query(
       'SELECT * FROM inv_products WHERE company_id = ? AND (id = ? OR LOWER(sku_code) = LOWER(?)) LIMIT 1 FOR UPDATE',
       [companyId, po.product_id, po.sku_code]
     );
 
-    const receiver = (receivedBy || po.recipient_name || 'Store Staff').trim();
+    const receiver = (body.received_by || po.recipient_name || 'Store Staff').trim();
     const modeLabel = po.purchase_mode === 'online' ? 'Online' : 'POP';
+    const incomingCost = Number(po.final_unit_cost || 0);
 
     if (products.length > 0) {
       const prod = products[0];
       const oldStock = Number(prod.current_stock || 0);
       const oldPrice = Number(prod.purchase_price || 0);
-      const receivedQty = Number(po.quantity || 0);
-      const incomingCost = Number(po.final_unit_cost || 0);
-      const newStock = oldStock + receivedQty;
+      const newStock = oldStock + goodQty;
 
-      // Moving Weighted Average Cost (WAC):
-      // ((OldStock * OldPrice) + (NewQty * NewPrice)) / TotalStock
-      const weightedAvgPrice =
-        oldStock > 0 && newStock > 0
-          ? Number((((oldStock * oldPrice) + (receivedQty * incomingCost)) / newStock).toFixed(4))
-          : incomingCost;
+      // Only add GOOD quantity into stock & compute WAC on goodQty
+      if (goodQty > 0) {
+        const weightedAvgPrice =
+          oldStock > 0 && newStock > 0
+            ? Number((((oldStock * oldPrice) + (goodQty * incomingCost)) / newStock).toFixed(4))
+            : incomingCost;
 
-      await conn.query(
-        `UPDATE inv_products
-         SET current_stock = ?, purchase_price = ?,
-             warehouse_name = COALESCE(NULLIF(?, ''), warehouse_name),
-             bin_code = COALESCE(NULLIF(?, ''), bin_code)
-         WHERE id = ? AND company_id = ?`,
-        [newStock, weightedAvgPrice, po.warehouse_name, po.bin_code, prod.id, companyId]
-      );
+        await conn.query(
+          `UPDATE inv_products
+           SET current_stock = ?, purchase_price = ?,
+               warehouse_name = COALESCE(NULLIF(?, ''), warehouse_name),
+               bin_code = COALESCE(NULLIF(?, ''), bin_code)
+           WHERE id = ? AND company_id = ?`,
+          [newStock, weightedAvgPrice, po.warehouse_name, po.bin_code, prod.id, companyId]
+        );
 
-      await conn.query(
-        `INSERT INTO inv_transactions (
-          id, company_id, txn_code, product_id, sku_code, product_name, uom,
-          warehouse_id, warehouse_name, bin_code, txn_type, quantity_changed,
-          running_balance, unit_cost, reference_doc_no, supplier_or_department, requested_by, remarks
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'INWARD_GRN', ?, ?, ?, ?, ?, ?, ?)`,
-        [
-          `TXN-${Date.now()}`,
-          companyId,
-          `TXN-${Math.floor(9000 + Math.random() * 999)}`,
-          prod.id,
-          prod.sku_code,
-          prod.product_name,
-          prod.uom,
-          prod.warehouse_id || '',
-          po.warehouse_name || prod.warehouse_name || '',
-          po.bin_code || prod.bin_code || '',
-          receivedQty,
-          newStock,
-          incomingCost,
-          po.po_number,
-          po.company_or_store_name,
-          receiver,
-          `Auto-GRN from Purchase Module (${modeLabel} | ${po.po_number} | Avg Cost: ₹${weightedAvgPrice.toFixed(2)})`,
-        ]
-      );
+        const grnRemarks = damagedQty > 0
+          ? `Auto-GRN (${modeLabel} | ${po.po_number}) | Good: ${goodQty} ${prod.uom}, Transit Damaged: ${damagedQty} ${prod.uom} | Avg Cost: ₹${weightedAvgPrice.toFixed(2)}`
+          : `Auto-GRN from Purchase Module (${modeLabel} | ${po.po_number} | Avg Cost: ₹${weightedAvgPrice.toFixed(2)})`;
+
+        await conn.query(
+          `INSERT INTO inv_transactions (
+            id, company_id, txn_code, product_id, sku_code, product_name, uom,
+            warehouse_id, warehouse_name, bin_code, txn_type, quantity_changed,
+            running_balance, unit_cost, reference_doc_no, supplier_or_department, requested_by, remarks
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'INWARD_GRN', ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            `TXN-${Date.now()}`,
+            companyId,
+            `TXN-${Math.floor(9000 + Math.random() * 999)}`,
+            prod.id,
+            prod.sku_code,
+            prod.product_name,
+            prod.uom,
+            prod.warehouse_id || '',
+            po.warehouse_name || prod.warehouse_name || '',
+            po.bin_code || prod.bin_code || '',
+            goodQty,
+            newStock,
+            incomingCost,
+            po.po_number,
+            po.company_or_store_name,
+            receiver,
+            grnRemarks,
+          ]
+        );
+      }
+
+      // Log damaged pieces separately in ledger (0 stock impact, full audit trail for vendor claim)
+      if (damagedQty > 0) {
+        const dmgDetails = [
+          `Transit Damage / Rejected on GRN (${po.po_number})`,
+          `Damaged Qty: ${damagedQty} ${prod.uom} @ ₹${incomingCost} (Excluded from stock)`,
+          `Vendor: ${po.company_or_store_name || 'N/A'}`,
+          damageRemarks,
+        ].filter(Boolean).join(' | ');
+
+        await conn.query(
+          `INSERT INTO inv_transactions (
+            id, company_id, txn_code, product_id, sku_code, product_name, uom,
+            warehouse_id, warehouse_name, bin_code, txn_type, quantity_changed,
+            running_balance, unit_cost, reference_doc_no, supplier_or_department, requested_by, remarks
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ADJUSTMENT', 0, ?, ?, ?, 'Transit Damage / GRN Rejected', ?, ?)`,
+          [
+            `TXN-DMG-${Date.now() + 1}`,
+            companyId,
+            `DMG-${Math.floor(9000 + Math.random() * 999)}`,
+            prod.id,
+            prod.sku_code,
+            prod.product_name,
+            prod.uom,
+            prod.warehouse_id || '',
+            po.warehouse_name || prod.warehouse_name || '',
+            po.bin_code || prod.bin_code || '',
+            newStock,
+            incomingCost,
+            po.po_number,
+            receiver,
+            dmgDetails,
+          ]
+        );
+      }
     }
 
+    const qcNote = damagedQty > 0
+      ? `QC Split: Good ${goodQty} ${po.uom}, Damaged ${damagedQty} ${po.uom}${damageRemarks ? ` (${damageRemarks})` : ''}`
+      : '';
+    const updatedPoRemarks = qcNote
+      ? (po.remarks ? `${po.remarks} | ${qcNote}` : qcNote)
+      : (po.remarks || '');
+
     await conn.query(
-      'UPDATE pur_orders SET is_received_in_inventory = 1, received_date = NOW() WHERE id = ? AND company_id = ?',
-      [poId, companyId]
+      `UPDATE pur_orders
+       SET is_received_in_inventory = 1, received_date = NOW(), remarks = ?
+       WHERE id = ? AND company_id = ?`,
+      [updatedPoRemarks, poId, companyId]
     );
 
     if (po.linked_request_id) {
@@ -378,7 +443,11 @@ async function receiveOrderIntoInventory(companyId, poId, receivedBy) {
 
     await conn.commit();
     return {
-      message: `${po.po_number} received! +${po.quantity} ${po.uom} auto-added to Inventory stock.`,
+      goodQty,
+      damagedQty,
+      message: damagedQty > 0
+        ? `${po.po_number} QC done! +${goodQty} ${po.uom} good stock added, ${damagedQty} ${po.uom} logged as transit damaged.`
+        : `${po.po_number} received! +${goodQty} ${po.uom} auto-added to Inventory stock.`,
     };
   } catch (err) {
     await conn.rollback();
