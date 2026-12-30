@@ -525,8 +525,17 @@ async function receiveStockGrn(companyId, body) {
     if (prods.length === 0) throw createHttpError(404, 'Product not found.');
 
     const prod = prods[0];
-    const newStock = Number(prod.current_stock) + qty;
-    const unitCost = Number(body.unit_cost ?? prod.purchase_price);
+    const oldStock = Number(prod.current_stock || 0);
+    const oldPrice = Number(prod.purchase_price || 0);
+    const newStock = oldStock + qty;
+    const incomingCost = Number(body.unit_cost ?? oldPrice);
+
+    // Moving Weighted Average Cost (WAC):
+    // ((OldStock * OldPrice) + (NewQty * NewPrice)) / TotalStock
+    const weightedAvgPrice =
+      oldStock > 0 && newStock > 0
+        ? Number((((oldStock * oldPrice) + (qty * incomingCost)) / newStock).toFixed(4))
+        : incomingCost;
 
     await conn.query(
       `UPDATE inv_products
@@ -534,8 +543,13 @@ async function receiveStockGrn(companyId, body) {
            warehouse_name = COALESCE(NULLIF(?, ''), warehouse_name),
            bin_code = COALESCE(NULLIF(?, ''), bin_code)
        WHERE id = ? AND company_id = ?`,
-      [newStock, unitCost, body.warehouse_name || '', body.bin_code || '', prod.id, companyId]
+      [newStock, weightedAvgPrice, body.warehouse_name || '', body.bin_code || '', prod.id, companyId]
     );
+
+    const baseRemarks = (body.remarks || '').trim();
+    const grnRemarks = baseRemarks
+      ? `${baseRemarks} | Avg Cost: ₹${weightedAvgPrice.toFixed(2)}`
+      : `Avg Cost: ₹${weightedAvgPrice.toFixed(2)}`;
 
     await conn.query(
       `INSERT INTO inv_transactions (
@@ -556,16 +570,16 @@ async function receiveStockGrn(companyId, body) {
         body.bin_code || prod.bin_code || '',
         qty,
         newStock,
-        unitCost,
+        incomingCost,
         body.reference_doc_no || '',
         body.supplier_name || 'Vendor',
         body.received_by || 'Store Staff',
-        body.remarks || '',
+        grnRemarks,
       ]
     );
 
     await conn.commit();
-    return { newStock };
+    return { newStock, weightedAvgPrice };
   } catch (err) {
     await conn.rollback();
     throw err;

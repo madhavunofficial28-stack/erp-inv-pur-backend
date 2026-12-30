@@ -314,7 +314,18 @@ async function receiveOrderIntoInventory(companyId, poId, receivedBy) {
 
     if (products.length > 0) {
       const prod = products[0];
-      const newStock = Number(prod.current_stock) + Number(po.quantity);
+      const oldStock = Number(prod.current_stock || 0);
+      const oldPrice = Number(prod.purchase_price || 0);
+      const receivedQty = Number(po.quantity || 0);
+      const incomingCost = Number(po.final_unit_cost || 0);
+      const newStock = oldStock + receivedQty;
+
+      // Moving Weighted Average Cost (WAC):
+      // ((OldStock * OldPrice) + (NewQty * NewPrice)) / TotalStock
+      const weightedAvgPrice =
+        oldStock > 0 && newStock > 0
+          ? Number((((oldStock * oldPrice) + (receivedQty * incomingCost)) / newStock).toFixed(4))
+          : incomingCost;
 
       await conn.query(
         `UPDATE inv_products
@@ -322,7 +333,7 @@ async function receiveOrderIntoInventory(companyId, poId, receivedBy) {
              warehouse_name = COALESCE(NULLIF(?, ''), warehouse_name),
              bin_code = COALESCE(NULLIF(?, ''), bin_code)
          WHERE id = ? AND company_id = ?`,
-        [newStock, Number(po.final_unit_cost), po.warehouse_name, po.bin_code, prod.id, companyId]
+        [newStock, weightedAvgPrice, po.warehouse_name, po.bin_code, prod.id, companyId]
       );
 
       await conn.query(
@@ -342,13 +353,13 @@ async function receiveOrderIntoInventory(companyId, poId, receivedBy) {
           prod.warehouse_id || '',
           po.warehouse_name || prod.warehouse_name || '',
           po.bin_code || prod.bin_code || '',
-          Number(po.quantity),
+          receivedQty,
           newStock,
-          Number(po.final_unit_cost),
+          incomingCost,
           po.po_number,
           po.company_or_store_name,
           receiver,
-          `Auto-GRN from Purchase Module (${modeLabel} | ${po.poNumber || po.po_number})`,
+          `Auto-GRN from Purchase Module (${modeLabel} | ${po.po_number} | Avg Cost: ₹${weightedAvgPrice.toFixed(2)})`,
         ]
       );
     }
